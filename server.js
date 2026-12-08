@@ -108,13 +108,14 @@ function serializePlayers(room) {
 function getPublicRooms() {
   const list = [];
   for (const room of rooms.values()) {
-    if (!room.codeOnly && !room.inMatch && room.players.size < MAX_PLAYERS) {
+    if (!room.codeOnly && room.players.size < MAX_PLAYERS) {
       list.push({
         code: room.code,
         name: room.name,
         count: room.players.size,
         max: MAX_PLAYERS,
         has_pass: room.password !== "",
+        in_match: room.inMatch,
       });
     }
   }
@@ -135,23 +136,24 @@ function removeClientFromRoom(ws) {
 
   if (!leaving) return;
 
-  if (ws.clientId === room.hostId || room.players.size === 0) {
-    broadcastRoom(room, {
-      type: "host_disconnected",
-      reason: "Oda kurucusunun bağlantısı koptu!",
-    });
-    for (const p of room.players.values()) {
-      p.ws.roomCode = null;
-    }
+  if (room.players.size === 0) {
     rooms.delete(room.code);
-  } else {
-    broadcastRoom(room, {
-      type: "peer_left",
-      peer_id: ws.clientId,
-      name: leaving.name,
-      players: serializePlayers(room),
-    });
+    return;
   }
+
+  // Kurucu düşerse odadaki bir sonraki oyuncuyu kurucu yap (oda kapanmasın!)
+  if (ws.clientId === room.hostId) {
+    const nextHost = room.players.keys().next().value;
+    room.hostId = nextHost;
+  }
+
+  broadcastRoom(room, {
+    type: "peer_left",
+    peer_id: ws.clientId,
+    name: leaving.name,
+    host_id: room.hostId,
+    players: serializePlayers(room),
+  });
 }
 
 wss.on("connection", (ws) => {
@@ -185,6 +187,7 @@ wss.on("connection", (ws) => {
           codeOnly: Boolean(data.code_only),
           hostId: ws.clientId,
           inMatch: false,
+          seed: 1,
           players: new Map(),
         };
         room.players.set(ws.clientId, {
@@ -267,18 +270,40 @@ wss.on("connection", (ws) => {
         send(ws, {
           type: "join_accepted",
           code,
+          room_name: room.name,
           host_id: room.hostId,
           players: serializePlayers(room),
         });
-        broadcastRoom(
-          room,
-          {
-            type: "peer_joined",
-            name: uname,
+
+        if (room.inMatch) {
+          // Oyun zaten başladıysa yeni/tekrar bağlanan oyuncuyu direkt maça sok
+          send(ws, {
+            type: "match_started",
+            seed: room.seed,
             players: serializePlayers(room),
-          },
-          ws.clientId
-        );
+          });
+          broadcastRoom(
+            room,
+            {
+              type: "peer_joined_match",
+              peer_id: ws.clientId,
+              name: uname,
+              char_index: freeChar,
+              players: serializePlayers(room),
+            },
+            ws.clientId
+          );
+        } else {
+          broadcastRoom(
+            room,
+            {
+              type: "peer_joined",
+              name: uname,
+              players: serializePlayers(room),
+            },
+            ws.clientId
+          );
+        }
         break;
       }
 
@@ -310,9 +335,10 @@ wss.on("connection", (ws) => {
         const room = rooms.get(ws.roomCode);
         if (!room || ws.clientId !== room.hostId) return;
         room.inMatch = true;
+        room.seed = Number(data.seed || 1);
         broadcastRoom(room, {
           type: "match_started",
-          seed: Number(data.seed || 1),
+          seed: room.seed,
           players: serializePlayers(room),
         });
         break;
